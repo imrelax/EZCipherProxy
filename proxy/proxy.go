@@ -1,0 +1,241 @@
+package proxy
+
+import (
+	"context"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"log"
+	"net"
+	"net/http"
+	"net/http/httputil"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+	"unicode"
+
+	"EZ-Encrypt-Middleware/config"
+	"EZ-Encrypt-Middleware/utils"
+	"github.com/gin-gonic/gin"
+	"golang.org/x/sync/semaphore"
+	"golang.org/x/time/rate"
+)
+
+type Proxy struct {
+	cfg     *config.Config
+	reverse *httputil.ReverseProxy
+	limiter *ipLimiter
+	slots   *semaphore.Weighted
+}
+
+type targetKey struct{}
+
+// New creates one connection pool and reverse proxy for all requests.
+func New(cfg *config.Config) *Proxy {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.MaxIdleConns = cfg.MaxIdleConns
+	transport.MaxIdleConnsPerHost = cfg.MaxIdleConns
+	transport.IdleConnTimeout = cfg.IdleConnTimeout
+	p := &Proxy{cfg: cfg}
+	if cfg.ConcurrencyLimitEnabled {
+		p.slots = semaphore.NewWeighted(int64(cfg.MaxConcurrentRequests))
+	}
+	if cfg.RateLimitEnabled {
+		p.limiter = &ipLimiter{perSecond: rate.Limit(cfg.RateLimitPerSecond), burst: cfg.RateLimitBurst, clients: make(map[string]*clientBucket)}
+	}
+	p.reverse = &httputil.ReverseProxy{
+		Transport:     transport,
+		FlushInterval: -1,
+		Rewrite: func(r *httputil.ProxyRequest) {
+			target := r.In.Context().Value(targetKey{}).(*url.URL)
+			r.Out.URL = target
+			r.Out.Host = target.Host
+			r.Out.Header.Del("X-IV")
+			r.SetXForwarded()
+		},
+		ModifyResponse: func(resp *http.Response) error {
+			for _, h := range []string{"Access-Control-Allow-Origin", "Access-Control-Allow-Credentials", "Access-Control-Allow-Headers", "Access-Control-Allow-Methods", "Access-Control-Max-Age"} {
+				resp.Header.Del(h)
+			}
+			return nil
+		},
+		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+			status := http.StatusBadGateway
+			var tooLarge *http.MaxBytesError
+			if errors.As(err, &tooLarge) {
+				status = http.StatusRequestEntityTooLarge
+			}
+			if errors.Is(err, context.DeadlineExceeded) || errors.Is(r.Context().Err(), context.DeadlineExceeded) {
+				status = http.StatusGatewayTimeout
+			}
+			log.Printf("upstream error request_id=%s status=%d type=%T", r.Header.Get("X-Request-ID"), status, err)
+			http.Error(w, http.StatusText(status), status)
+		},
+	}
+	return p
+}
+
+// NormalizePath rejects ambiguous paths before they reach the backend.
+func NormalizePath(path string) bool {
+	if !strings.HasPrefix(path, "/") || strings.Contains(path, "//") || strings.Contains(path, "\\") {
+		return false
+	}
+	for _, r := range path {
+		if unicode.IsControl(r) {
+			return false
+		}
+	}
+	for _, segment := range strings.Split(path, "/") {
+		if segment == "." || segment == ".." {
+			return false
+		}
+	}
+	return true
+}
+
+// ResolvePath maps a decrypted client path to the backend path.
+func ResolvePath(cfg *config.Config, plain string) (string, string, error) {
+	u, err := url.ParseRequestURI(plain)
+	if err != nil || u.IsAbs() || u.Host != "" || strings.Contains(plain, "#") || !NormalizePath(u.Path) || strings.Contains(u.Path, "%") {
+		return "", "", fmt.Errorf("invalid decrypted path")
+	}
+	path := u.Path
+	if cfg.SubscriptionPrefix != "" && strings.HasPrefix(path, cfg.SubscriptionPrefix+"/") {
+		path = strings.TrimPrefix(path, cfg.SubscriptionPrefix)
+		if !cfg.SubscriptionPathAllowed(path) {
+			return "", "", fmt.Errorf("subscription path not allowed")
+		}
+	} else {
+		path = cfg.ApiPrefix + path
+	}
+	return path, u.RawQuery, nil
+}
+
+func (p *Proxy) Handle(c *gin.Context) {
+	iv := c.GetHeader("X-IV")
+	encoded := strings.TrimPrefix(c.Request.URL.Path, "/")
+	if len(encoded) > 16384 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid path"})
+		return
+	}
+	data, err := base64.URLEncoding.DecodeString(encoded)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid encrypted path"})
+		return
+	}
+	plain, err := utils.Decryption(string(data), iv)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid encrypted path"})
+		return
+	}
+	path, query, err := ResolvePath(p.cfg, plain)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid path"})
+		return
+	}
+	if p.limiter != nil {
+		// RemoteAddr is the direct peer. Forwarded headers are deliberately not trusted.
+		ip, _, err := net.SplitHostPort(c.Request.RemoteAddr)
+		if err != nil || net.ParseIP(ip) == nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid remote address"})
+			return
+		}
+		retry := p.limiter.allow(net.ParseIP(ip).String(), time.Now())
+		if retry > 0 {
+			seconds := (retry + time.Second - 1) / time.Second
+			c.Header("Retry-After", strconv.FormatInt(int64(seconds), 10))
+			c.JSON(http.StatusTooManyRequests, gin.H{"error": "请求过于频繁，请稍后重试"})
+			return
+		}
+	}
+	if p.slots != nil {
+		if !p.slots.TryAcquire(1) {
+			c.Header("Retry-After", "1")
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "服务繁忙，请稍后重试"})
+			return
+		}
+		defer p.slots.Release(1)
+	}
+	p.Forward(c, path, joinQuery(query, c.Request.URL.RawQuery))
+}
+
+func joinQuery(a, b string) string {
+	if a == "" {
+		return b
+	}
+	if b == "" {
+		return a
+	}
+	return a + "&" + b
+}
+
+// Forward targets only the configured backend, preserving its base path.
+func (p *Proxy) Forward(c *gin.Context, path, query string) {
+	if !NormalizePath(path) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid path"})
+		return
+	}
+	target := *p.cfg.Backend
+	target.Path = strings.TrimRight(target.Path, "/") + path
+	target.RawPath = ""
+	target.RawQuery = query
+	ctx, cancel := context.WithTimeout(c.Request.Context(), p.cfg.Timeout)
+	// ServeHTTP 同步完成整个转发，所以此处的 defer cancel 只在响应返回后才执行；
+	// 不要把它挪进 Rewrite（那里会在 ServeHTTP 返回前触发取消，导致上游请求被中断）。
+	defer cancel()
+	ctx = context.WithValue(ctx, targetKey{}, &target)
+	p.reverse.ServeHTTP(c.Writer, c.Request.WithContext(ctx))
+}
+
+// Each peer has an independent bucket managed by the official rate package.
+type clientBucket struct {
+	limiter  *rate.Limiter
+	lastSeen time.Time
+}
+
+type ipLimiter struct {
+	mu        sync.Mutex
+	perSecond rate.Limit
+	burst     int
+	clients   map[string]*clientBucket
+	sweepAt   time.Time
+}
+
+func (l *ipLimiter) allow(ip string, now time.Time) time.Duration {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	const maxClients = 100000
+	// Keep idle buckets until they would have fully refilled.
+	idle := time.Duration(float64(time.Second)*float64(l.burst)/float64(l.perSecond)) + time.Second
+	if idle < time.Minute {
+		idle = time.Minute
+	}
+	if !now.Before(l.sweepAt) {
+		for key, client := range l.clients {
+			if now.Sub(client.lastSeen) >= idle {
+				delete(l.clients, key)
+			}
+		}
+		l.sweepAt = now.Add(time.Minute)
+	}
+	client, ok := l.clients[ip]
+	if !ok {
+		if len(l.clients) >= maxClients {
+			return time.Minute
+		}
+		client = &clientBucket{limiter: rate.NewLimiter(l.perSecond, l.burst)}
+		l.clients[ip] = client
+	}
+	client.lastSeen = now
+	if client.limiter.AllowN(now, 1) {
+		return 0
+	}
+	seconds := (1 - client.limiter.TokensAt(now)) / float64(l.perSecond)
+	delay := time.Duration(seconds * float64(time.Second))
+	if delay < time.Nanosecond {
+		return time.Nanosecond
+	}
+	return delay
+}

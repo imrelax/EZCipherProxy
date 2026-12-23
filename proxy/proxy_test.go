@@ -1,0 +1,212 @@
+package proxy
+
+import (
+	"crypto/aes"
+	"crypto/cipher"
+	"encoding/base64"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"EZ-Encrypt-Middleware/config"
+	"github.com/gin-gonic/gin"
+)
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func testConfig(t *testing.T) *config.Config {
+	t.Helper()
+	cfg, err := config.Parse(func(k string) (string, bool) {
+		switch k {
+		case "BACKEND_API_URL":
+			return "https://example.com/base", true
+		case "AES_KEY":
+			return "0123456789abcdef", true
+		case "REQUEST_TIMEOUT":
+			return "50", true
+		}
+		return "", false
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	config.AppConfig = cfg
+	return cfg
+}
+func encrypt(t *testing.T, plain, iv string) string {
+	t.Helper()
+	block, err := aes.NewCipher([]byte(config.AppConfig.AESKey))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := []byte(plain)
+	n := aes.BlockSize - len(b)%aes.BlockSize
+	for i := 0; i < n; i++ {
+		b = append(b, byte(n))
+	}
+	cipher.NewCBCEncrypter(block, []byte(iv)).CryptBlocks(b, b)
+	return base64.URLEncoding.EncodeToString([]byte(base64.StdEncoding.EncodeToString(b)))
+}
+func TestResolvePath(t *testing.T) {
+	cfg := testConfig(t)
+	for _, tc := range []struct {
+		in, path, query string
+		valid           bool
+	}{
+		{"/user/info", "/api/v1/user/info", "", true}, {"/sub/x?a=1", "/x", "a=1", true},
+		{"", "", "", false}, {"../x", "", "", false}, {"/sub/../admin", "", "", false},
+		{"/%2e%2e/admin", "", "", false}, {"/a//b", "", "", false}, {"/%252e%252e/a", "", "", false},
+	} {
+		p, q, err := ResolvePath(cfg, tc.in)
+		if (err == nil) != tc.valid || p != tc.path || q != tc.query {
+			t.Errorf("%q got %q %q %v", tc.in, p, q, err)
+		}
+	}
+}
+func TestForward(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	cfg := testConfig(t)
+	p := New(cfg)
+	p.reverse.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path != "/base/api/v1/user/info" || r.URL.RawQuery != "page=2" || r.Header.Get("X-IV") != "" {
+			t.Errorf("unexpected upstream %s", r.URL)
+		}
+		return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("ok"))}, nil
+	})
+	router := gin.New()
+	router.NoRoute(p.Handle)
+	iv := "abcdef0123456789"
+	for _, tc := range []struct {
+		path, iv string
+		status   int
+	}{
+		{"/" + encrypt(t, "/user/info", iv) + "?page=2", iv, 200},
+		{"/" + encrypt(t, "/user/info", iv), "bad", 400},
+		{"/" + encrypt(t, "/../admin", iv), iv, 400},
+		{"/not-base64!", iv, 400},
+	} {
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest("GET", tc.path, nil)
+		r.Header.Set("X-IV", tc.iv)
+		router.ServeHTTP(w, r)
+		if w.Code != tc.status {
+			t.Errorf("status %d want %d: %s", w.Code, tc.status, w.Body)
+		}
+	}
+}
+func TestTimeoutAndCallback(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	cfg := testConfig(t)
+	p := New(cfg)
+	p.reverse.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path != "/base/notify" || r.URL.RawQuery != "trade=123" {
+			t.Errorf("unexpected URL %s", r.URL)
+		}
+		<-r.Context().Done()
+		return nil, r.Context().Err()
+	})
+	router := gin.New()
+	router.NoRoute(func(c *gin.Context) { p.Forward(c, "/notify", c.Request.URL.RawQuery) })
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, httptest.NewRequest("POST", "/notify?trade=123", nil))
+	if w.Code != 504 {
+		t.Fatalf("status %d", w.Code)
+	}
+}
+
+func TestRateLimit(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	cfg := testConfig(t)
+	cfg.RateLimitEnabled = true
+	cfg.RateLimitPerSecond = 1
+	cfg.RateLimitBurst = 1
+	p := New(cfg)
+	p.reverse.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("ok"))}, nil
+	})
+	r := gin.New()
+	r.NoRoute(p.Handle)
+	iv := "abcdef0123456789"
+	path := "/" + encrypt(t, "/user/info", iv)
+	for _, tc := range []struct {
+		peer   string
+		status int
+	}{
+		{"192.0.2.1:1000", 200}, {"192.0.2.1:2000", 429}, {"192.0.2.2:1000", 200},
+	} {
+		req := httptest.NewRequest("GET", path, nil)
+		req.RemoteAddr = tc.peer
+		req.Header.Set("X-IV", iv)
+		req.Header.Set("X-Forwarded-For", "198.51.100.1")
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		if w.Code != tc.status {
+			t.Errorf("peer %s got %d", tc.peer, w.Code)
+		}
+		if tc.status == 429 && w.Header().Get("Retry-After") == "" {
+			t.Error("missing Retry-After")
+		}
+	}
+}
+
+func TestTokenRefill(t *testing.T) {
+	l := &ipLimiter{perSecond: 1, burst: 1, clients: make(map[string]*clientBucket)}
+	now := time.Now()
+	if l.allow("a", now) != 0 || l.allow("a", now.Add(500*time.Millisecond)) <= 0 || l.allow("a", now.Add(time.Second)) != 0 {
+		t.Fatal("incorrect token refill")
+	}
+	l = &ipLimiter{perSecond: 10, burst: 2, clients: make(map[string]*clientBucket)}
+	if l.allow("a", now) != 0 || l.allow("a", now) != 0 || l.allow("a", now) <= 0 || l.allow("a", now.Add(100*time.Millisecond)) != 0 {
+		t.Fatal("incorrect burst behavior")
+	}
+}
+
+func TestConcurrencyLimit(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	cfg := testConfig(t)
+	cfg.ConcurrencyLimitEnabled = true
+	cfg.MaxConcurrentRequests = 1
+	p := New(cfg)
+	if !p.slots.TryAcquire(1) {
+		t.Fatal("failed to reserve slot")
+	}
+	r := gin.New()
+	r.NoRoute(p.Handle)
+	iv := "abcdef0123456789"
+	req := httptest.NewRequest("GET", "/"+encrypt(t, "/user/info", iv), nil)
+	req.Header.Set("X-IV", iv)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	if w.Code != 503 || w.Header().Get("Retry-After") == "" {
+		t.Fatalf("got %d", w.Code)
+	}
+	p.slots.Release(1)
+	p.reverse.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("ok"))}, nil
+	})
+	w = httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	if w.Code != 200 {
+		t.Fatalf("got %d after release", w.Code)
+	}
+	if !p.slots.TryAcquire(1) {
+		t.Fatal("slot was not released")
+	}
+	p.slots.Release(1)
+}
+
+func TestSubscriptionAllowlist(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.SubscriptionAllowedPaths = "/allowed"
+	if p, _, err := ResolvePath(cfg, "/sub/allowed"); err != nil || p != "/allowed" {
+		t.Fatal(p, err)
+	}
+	if _, _, err := ResolvePath(cfg, "/sub/other"); err == nil {
+		t.Fatal("unexpected allowed path")
+	}
+}

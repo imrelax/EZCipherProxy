@@ -1,0 +1,125 @@
+# EZCipherProxy
+
+EZCipherProxy 是基于 Go 和 Gin 的 API 代理，兼容 EZ_THEME 的路径加密协议。解密请求路径后转发到 Xboard，支持订阅路径、支付回调、访问限流和并发限制。
+
+## 快速开始
+
+复制配置模板并填写后端地址及与 EZ_THEME 一致的密钥。
+
+```bash
+cp .env.example .env
+```
+
+已有 `.env` 时请保留原文件。配置值后不要添加行内注释。系统环境变量优先于 `.env`。
+
+本地运行需要 Go 1.24 或以上版本。
+
+```bash
+go run .
+```
+
+## 配置
+
+| 变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `PORT` | `3000` | 监听端口 |
+| `BACKEND_API_URL` | 必填 | HTTP(S) 后端根地址，可包含基础路径 |
+| `AES_KEY` | 必填 | 16 字节 UTF-8 字符串，与 EZ_THEME 一致 |
+| `PATH_PREFIX` | 空 | 外部请求前缀，例如 `/ez` |
+| `API_PREFIX` | `/api/v1` | 普通 API 转发前缀 |
+| `SUBSCRIPTION_PREFIX` | `/sub` | 客户端订阅路径标记前缀 |
+| `ALLOWED_PAYMENT_NOTIFY_PATHS` | 空 | 支付回调直通路径，多个路径用英文逗号分隔 |
+| `CORS_ORIGIN` | `*` | `*` 允许所有来源且不启用凭据，其他值启用白名单 |
+| `ALLOWED_ORIGINS` | `*` | 白名单模式下填写完整来源，多个来源用英文逗号分隔 |
+| `REQUEST_TIMEOUT` | `30000` | 转发总超时，单位为毫秒 |
+| `MAX_IDLE_CONNS` | `100` | 连接池空闲连接上限，同时用于每个主机 |
+| `IDLE_CONN_TIMEOUT` | `90s` | 空闲连接保留时间 |
+| `ENABLE_LOGGING` | `false` | 记录请求状态和耗时 |
+| `DEBUG_MODE` | `false` | 开启 Gin 调试模式 |
+
+密钥和 IV 按字符串原始字节使用，不进行十六进制解码或大小写转换。现有 CBC 协议不提供密文完整性认证，升级加密协议需要客户端同步适配。
+
+如需跨域携带凭据，设置 `CORS_ORIGIN=restricted`，并将 `ALLOWED_ORIGINS` 设置为实际来源，例如 `https://app.example.com`。
+
+## 转发规则
+
+- 解密为 `/user/info` 时，转发到 `/api/v1/user/info`。
+- 解密为 `/sub/x` 时，去掉订阅标记，转发到 `/x`。
+- 配置的支付回调路径直接转发并保留查询参数。配置路径不包含外部 `PATH_PREFIX` 或查询参数。
+- 设置 `PATH_PREFIX=/ez` 后，外部请求需带 `/ez` 前缀。
+- `/healthz` 和 `/readyz` 提供健康检查，无需加密。
+
+以上路径示例使用默认 API 和订阅前缀。流式响应也受请求总超时限制。
+
+## 访问频率限制
+
+通过 Go 官方 `golang.org/x/time/rate` 令牌桶限制普通请求。默认关闭，开启示例
+
+```env
+ENABLE_RATE_LIMIT=true
+RATE_LIMIT_PER_SECOND=10
+RATE_LIMIT_BURST=20
+```
+
+每个 IP 每秒补充 10 个令牌，最多积累 20 个。超限返回 429 和 `Retry-After`。
+
+限流使用直连 IP，不信任 `X-Forwarded-For`。经过反向代理时，代理后的用户共享限额。限额仅在当前进程内生效。
+
+## 并发限制
+
+通过 Go 官方 `golang.org/x/sync/semaphore` 控制同时转发的普通请求数。默认关闭，开启示例
+
+```env
+ENABLE_CONCURRENCY_LIMIT=true
+MAX_CONCURRENT_REQUESTS=100
+```
+
+达到上限立即返回 503 和 `Retry-After`。请求结束后释放名额，流式响应在结束前持续占用名额。
+
+两种限制可独立启用。支付回调和健康检查不受这两项限制。
+
+## Docker 部署
+
+使用项目中的 Compose 配置
+
+```bash
+docker compose up -d --build
+docker compose logs -f middleware
+```
+
+使用 GHCR 镜像
+
+```bash
+docker run -d --name ezcipherproxy --restart unless-stopped \
+  --env-file .env -p 3000:3000 ghcr.io/imrelax/ezcipherproxy:latest
+```
+
+端口映射需与 `PORT` 一致。私有镜像需要先登录 GHCR。
+
+## 测试与构建
+
+```bash
+go test ./...
+go test -race ./...
+go vet ./...
+```
+
+运行 `./build.sh` 可生成 Linux AMD64、ARM64 程序及配置模板，输出到 `dist/`。
+
+GitHub Actions 在 main 分支更新、推送 v 开头的标签或手动触发时运行测试，通过后构建并发布 AMD64、ARM64 镜像到 GHCR。
+
+请勿提交真实的 `.env` 文件或密钥。
+
+## 请求大小与订阅路径保护
+
+`MAX_REQUEST_BODY_BYTES=8388608` 限制请求体大小，单位为字节。
+
+可通过 `SUBSCRIPTION_ALLOWED_PATHS` 设置允许的后端订阅路径，使用英文逗号分隔，按完整路径匹配。留空保持原有订阅转发行为。上线前请根据客户端实际请求填写。
+
+GitHub Actions 使用 Go 1.27 运行测试、Vet 和 govulncheck。Docker 构建使用 Go 1.27。
+
+## 版本号
+
+启动日志包含 `version=`。运行 `./proxy-server --version` 可查看版本。
+本地默认版本为 `dev`，可使用 `VERSION=v0.0.5 ./build.sh` 指定版本。
+GitHub Actions 使用版本标签作为程序版本，普通提交使用 `dev-提交号`。
