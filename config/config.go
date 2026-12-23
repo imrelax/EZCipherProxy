@@ -16,7 +16,7 @@ import (
 type Config struct {
 	Port, BackendAPIURL, AESKey, CORSOrigin, AllowedOrigins             string
 	RequestTimeout, EnableLogging, DebugMode, AllowedPaymentNotifyPaths string
-	PathPrefix, ApiPrefix, SubscriptionPrefix                           string
+	PathPrefix, ApiPrefix                                               string
 	Backend                                                             *url.URL
 	MaxRequestBodyBytes                                                 int64
 	SubscriptionAllowedPaths                                            string
@@ -57,7 +57,6 @@ func Parse(lookup func(string) (string, bool)) (*Config, error) {
 		EnableLogging: get("ENABLE_LOGGING", "false"), DebugMode: get("DEBUG_MODE", "false"),
 		AllowedPaymentNotifyPaths: get("ALLOWED_PAYMENT_NOTIFY_PATHS", ""),
 		PathPrefix:                get("PATH_PREFIX", ""), ApiPrefix: get("API_PREFIX", "/api/v1"),
-		SubscriptionPrefix: get("SUBSCRIPTION_PREFIX", "/sub"),
 	}
 	c.SubscriptionAllowedPaths = get("SUBSCRIPTION_ALLOWED_PATHS", "")
 	body, bodyErr := strconv.ParseInt(get("MAX_REQUEST_BODY_BYTES", "8388608"), 10, 64)
@@ -86,7 +85,7 @@ func Parse(lookup func(string) (string, bool)) (*Config, error) {
 	u.RawPath = ""
 	c.Backend = u
 	c.BackendAPIURL = u.String()
-	for name, ptr := range map[string]*string{"PATH_PREFIX": &c.PathPrefix, "API_PREFIX": &c.ApiPrefix, "SUBSCRIPTION_PREFIX": &c.SubscriptionPrefix} {
+	for name, ptr := range map[string]*string{"PATH_PREFIX": &c.PathPrefix, "API_PREFIX": &c.ApiPrefix} {
 		if *ptr != "" && !strings.HasPrefix(*ptr, "/") {
 			return nil, fmt.Errorf("%s 必须以 / 开头", name)
 		}
@@ -188,12 +187,27 @@ func split(s string) []string {
 	return out
 }
 
-func (c *Config) SubscriptionPathAllowed(path string) bool {
-	if strings.TrimSpace(c.SubscriptionAllowedPaths) == "" {
-		return true
+// IsSubscriptionPath identifies configured subscription paths, including incomplete ones.
+func (c *Config) IsSubscriptionPath(path string) bool {
+	for _, prefix := range split(c.SubscriptionAllowedPaths) {
+		prefix = strings.TrimRight(prefix, "/")
+		if prefix != "" && (path == prefix || strings.HasPrefix(path, prefix+"/")) {
+			return true
+		}
 	}
-	for _, p := range split(c.SubscriptionAllowedPaths) {
-		if p == path {
+	return false
+}
+
+// SubscriptionPathAllowed accepts one nonempty token segment after a configured
+// backend subscription path. The backend remains authoritative for token validity.
+func (c *Config) SubscriptionPathAllowed(path string) bool {
+	for _, prefix := range split(c.SubscriptionAllowedPaths) {
+		prefix = strings.TrimRight(prefix, "/")
+		if prefix == "" || !strings.HasPrefix(path, prefix+"/") {
+			continue
+		}
+		token := strings.TrimPrefix(path, prefix+"/")
+		if token != "" && !strings.ContainsAny(token, "/%\\?#") {
 			return true
 		}
 	}

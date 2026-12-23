@@ -3,8 +3,10 @@ package proxy
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -31,6 +33,7 @@ type Proxy struct {
 }
 
 type targetKey struct{}
+type subscriptionKey struct{}
 
 // New creates one connection pool and reverse proxy for all requests.
 func New(cfg *config.Config) *Proxy {
@@ -56,6 +59,20 @@ func New(cfg *config.Config) *Proxy {
 			r.SetXForwarded()
 		},
 		ModifyResponse: func(resp *http.Response) error {
+			if resp.Request != nil && resp.StatusCode >= 400 && isSubscriptionResponse(resp) {
+				// Never relay the backend's error body or headers to subscription clients.
+				resp.Body.Close()
+				code, message := subscriptionError(resp.StatusCode)
+				body, _ := json.Marshal(map[string]string{"code": code, "message": message})
+				resp.Body = io.NopCloser(strings.NewReader(string(body)))
+				resp.Header = make(http.Header)
+				resp.Header.Set("Content-Type", "application/json; charset=utf-8")
+				resp.Header.Set("Cache-Control", "no-store")
+				resp.ContentLength = int64(len(body))
+				resp.Header.Set("Content-Length", strconv.Itoa(len(body)))
+				resp.TransferEncoding = nil
+				resp.Trailer = nil
+			}
 			for _, h := range []string{"Access-Control-Allow-Origin", "Access-Control-Allow-Credentials", "Access-Control-Allow-Headers", "Access-Control-Allow-Methods", "Access-Control-Max-Age"} {
 				resp.Header.Del(h)
 			}
@@ -75,6 +92,26 @@ func New(cfg *config.Config) *Proxy {
 		},
 	}
 	return p
+}
+
+func isSubscriptionResponse(resp *http.Response) bool {
+	subscription, _ := resp.Request.Context().Value(subscriptionKey{}).(bool)
+	return subscription
+}
+
+// subscriptionError translates upstream HTTP failures into public proxy errors.
+func subscriptionError(status int) (string, string) {
+	switch status {
+	case http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusGone:
+		return "SUBSCRIPTION_INVALID", "订阅令牌无效或已失效"
+	case http.StatusTooManyRequests:
+		return "SUBSCRIPTION_RATE_LIMITED", "订阅请求过于频繁"
+	default:
+		if status >= 500 {
+			return "SUBSCRIPTION_UNAVAILABLE", "订阅服务暂时不可用"
+		}
+		return "SUBSCRIPTION_REQUEST_INVALID", "订阅请求无效"
+	}
 }
 
 // NormalizePath rejects ambiguous paths before they reach the backend.
@@ -102,8 +139,7 @@ func ResolvePath(cfg *config.Config, plain string) (string, string, error) {
 		return "", "", fmt.Errorf("invalid decrypted path")
 	}
 	path := u.Path
-	if cfg.SubscriptionPrefix != "" && strings.HasPrefix(path, cfg.SubscriptionPrefix+"/") {
-		path = strings.TrimPrefix(path, cfg.SubscriptionPrefix)
+	if cfg.IsSubscriptionPath(path) {
 		if !cfg.SubscriptionPathAllowed(path) {
 			return "", "", fmt.Errorf("subscription path not allowed")
 		}
@@ -186,6 +222,7 @@ func (p *Proxy) Forward(c *gin.Context, path, query string) {
 	// 不要把它挪进 Rewrite（那里会在 ServeHTTP 返回前触发取消，导致上游请求被中断）。
 	defer cancel()
 	ctx = context.WithValue(ctx, targetKey{}, &target)
+	ctx = context.WithValue(ctx, subscriptionKey{}, p.cfg.SubscriptionPathAllowed(path))
 	p.reverse.ServeHTTP(c.Writer, c.Request.WithContext(ctx))
 }
 

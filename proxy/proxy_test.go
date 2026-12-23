@@ -54,12 +54,13 @@ func encrypt(t *testing.T, plain, iv string) string {
 }
 func TestResolvePath(t *testing.T) {
 	cfg := testConfig(t)
+	cfg.SubscriptionAllowedPaths = "/x"
 	for _, tc := range []struct {
 		in, path, query string
 		valid           bool
 	}{
-		{"/user/info", "/api/v1/user/info", "", true}, {"/sub/x?a=1", "/x", "a=1", true},
-		{"", "", "", false}, {"../x", "", "", false}, {"/sub/../admin", "", "", false},
+		{"/user/info", "/api/v1/user/info", "", true}, {"/x/token?a=1", "/x/token", "a=1", true},
+		{"", "", "", false}, {"../x", "", "", false}, {"/cl/../admin", "", "", false},
 		{"/%2e%2e/admin", "", "", false}, {"/a//b", "", "", false}, {"/%252e%252e/a", "", "", false},
 	} {
 		p, q, err := ResolvePath(cfg, tc.in)
@@ -202,11 +203,45 @@ func TestConcurrencyLimit(t *testing.T) {
 
 func TestSubscriptionAllowlist(t *testing.T) {
 	cfg := testConfig(t)
-	cfg.SubscriptionAllowedPaths = "/allowed"
-	if p, _, err := ResolvePath(cfg, "/sub/allowed"); err != nil || p != "/allowed" {
+	cfg.SubscriptionAllowedPaths = "/cl/dy/"
+	if p, _, err := ResolvePath(cfg, "/cl/dy/629a1fcdd4a707f35cde8423f402c8e5"); err != nil || p != "/cl/dy/629a1fcdd4a707f35cde8423f402c8e5" {
 		t.Fatal(p, err)
 	}
-	if _, _, err := ResolvePath(cfg, "/sub/other"); err == nil {
-		t.Fatal("unexpected allowed path")
+	if cfg.IsSubscriptionPath("/cl/dy-other/token") {
+		t.Fatal("unrelated path matched subscription prefix")
+	}
+	for _, path := range []string{"/cl/dy", "/cl/dy/", "/cl/dy/token/extra"} {
+		if _, _, err := ResolvePath(cfg, path); err == nil {
+			t.Errorf("unexpected allowed path %s", path)
+		}
+	}
+}
+
+func TestSubscriptionErrorTranslation(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	cfg := testConfig(t)
+	cfg.SubscriptionAllowedPaths = "/cl/dy/"
+	p := New(cfg)
+	for _, tc := range []struct {
+		status int
+		code   string
+	}{
+		{404, "SUBSCRIPTION_INVALID"}, {403, "SUBSCRIPTION_INVALID"},
+		{429, "SUBSCRIPTION_RATE_LIMITED"}, {500, "SUBSCRIPTION_UNAVAILABLE"},
+		{400, "SUBSCRIPTION_REQUEST_INVALID"},
+	} {
+		p.reverse.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return &http.Response{Request: r, StatusCode: tc.status, Header: http.Header{"Location": {"/xb/private"}}, Body: io.NopCloser(strings.NewReader("XB secret /cl/dy/token"))}, nil
+		})
+		router := gin.New()
+		router.NoRoute(p.Handle)
+		iv := "abcdef0123456789"
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest("GET", "/"+encrypt(t, "/cl/dy/token", iv), nil)
+		r.Header.Set("X-IV", iv)
+		router.ServeHTTP(w, r)
+		if w.Code != tc.status || !strings.Contains(w.Body.String(), tc.code) || strings.Contains(w.Body.String(), "XB secret") || w.Header().Get("Location") != "" {
+			t.Errorf("status %d body %s headers %v", w.Code, w.Body, w.Header())
+		}
 	}
 }

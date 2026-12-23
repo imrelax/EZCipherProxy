@@ -1,6 +1,6 @@
 # EZCipherProxy
 
-EZCipherProxy 是基于 Go 和 Gin 的 API 代理，兼容 EZ_THEME 的路径加密协议。解密请求路径后转发到 Xboard，支持订阅路径、支付回调、访问限流和并发限制。
+EZCipherProxy 是基于 Go 和 Gin 的 API 代理，兼容 [EZ_THEME](https://github.com/EZTHEME/EZ_THEME) 的路径加密协议。解密请求路径后转发到 Xboard，支持订阅路径、支付回调、访问限流和并发限制。
 
 ## 快速开始
 
@@ -27,7 +27,6 @@ go run .
 | `AES_KEY` | 必填 | 16 字节 UTF-8 字符串，与 EZ_THEME 一致 |
 | `PATH_PREFIX` | 空 | 外部请求前缀，例如 `/ez` |
 | `API_PREFIX` | `/api/v1` | 普通 API 转发前缀 |
-| `SUBSCRIPTION_PREFIX` | `/sub` | 客户端订阅路径标记前缀 |
 | `ALLOWED_PAYMENT_NOTIFY_PATHS` | 空 | 支付回调直通路径，多个路径用英文逗号分隔 |
 | `CORS_ORIGIN` | `*` | `*` 允许所有来源且不启用凭据，其他值启用白名单 |
 | `ALLOWED_ORIGINS` | `*` | 白名单模式下填写完整来源，多个来源用英文逗号分隔 |
@@ -44,7 +43,7 @@ go run .
 ## 转发规则
 
 - 解密为 `/user/info` 时，转发到 `/api/v1/user/info`。
-- 解密为 `/sub/x` 时，去掉订阅标记，转发到 `/x`。
+- 解密路径匹配订阅路径前缀时，校验令牌段并直接转发。
 - 配置的支付回调路径直接转发并保留查询参数。配置路径不包含外部 `PATH_PREFIX` 或查询参数。
 - 设置 `PATH_PREFIX=/ez` 后，外部请求需带 `/ez` 前缀。
 - `/healthz` 和 `/readyz` 提供健康检查，无需加密。
@@ -106,7 +105,7 @@ go vet ./...
 
 运行 `./build.sh` 可生成 Linux AMD64、ARM64 程序及配置模板，输出到 `dist/`。
 
-GitHub Actions 在 main 分支更新、推送 v 开头的标签或手动触发时运行测试，通过后构建并发布 AMD64、ARM64 镜像到 GHCR。
+GitHub Actions 在 main 分支更新、推送 v 开头的标签或手动触发时运行测试、Vet 和 govulncheck。只有推送 v 开头的标签，或手动触发时勾选 release 输入，才会构建并发布 AMD64、ARM64 镜像到 GHCR 并创建 GitHub Release；普通提交不发布。
 
 请勿提交真实的 `.env` 文件或密钥。
 
@@ -114,7 +113,9 @@ GitHub Actions 在 main 分支更新、推送 v 开头的标签或手动触发�
 
 `MAX_REQUEST_BODY_BYTES=8388608` 限制请求体大小，单位为字节。
 
-可通过 `SUBSCRIPTION_ALLOWED_PATHS` 设置允许的后端订阅路径，使用英文逗号分隔，按完整路径匹配。留空保持原有订阅转发行为。上线前请根据客户端实际请求填写。
+通过 `SUBSCRIPTION_ALLOWED_PATHS=/cl/dy/` 设置后端订阅路径前缀，多个前缀使用英文逗号分隔。客户端解密路径应为 `/cl/dy/令牌`。程序要求前缀后有且仅有一个非空令牌段，并由后端验证令牌是否有效。留空时不允许订阅转发。
+
+订阅请求的上游 HTTP 错误会转换为本项目 JSON 错误，包含 `code` 和 `message`，不转发上游错误正文或响应头。401、403、404、410 对应 `SUBSCRIPTION_INVALID`，429 对应 `SUBSCRIPTION_RATE_LIMITED`，5xx 对应 `SUBSCRIPTION_UNAVAILABLE`，其余 4xx 对应 `SUBSCRIPTION_REQUEST_INVALID`。
 
 GitHub Actions 使用 Go 1.27 运行测试、Vet 和 govulncheck。Docker 构建使用 Go 1.27。
 
