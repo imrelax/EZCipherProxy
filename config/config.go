@@ -177,6 +177,14 @@ func (c *Config) IsPaymentNotifyPath(path string) bool {
 	}
 	return false
 }
+
+// IsPaymentNotifyEndpoint identifies the public Xboard payment callback route
+// family so unknown callback paths can be rejected without requiring PATH_PREFIX.
+func (c *Config) IsPaymentNotifyEndpoint(path string) bool {
+	base := strings.TrimRight(c.ApiPrefix, "/") + "/guest/payment/notify"
+	return path == base || strings.HasPrefix(path, base+"/")
+}
+
 func split(s string) []string {
 	var out []string
 	for _, item := range strings.Split(s, ",") {

@@ -65,3 +65,56 @@ func TestBodyLimit(t *testing.T) {
 		t.Fatalf("got %d", w.Code)
 	}
 }
+
+func TestPaymentNotifyWhitelistBypassesPrefixAndRejectsUnknownPaths(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	backendCalls := 0
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		backendCalls++
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(r.URL.RequestURI()))
+	}))
+	defer backend.Close()
+
+	allowedPath := "/api/v1/guest/payment/notify/Ezpay/ABC123"
+	cfg, err := config.Parse(func(k string) (string, bool) {
+		switch k {
+		case "BACKEND_API_URL":
+			return backend.URL, true
+		case "AES_KEY":
+			return "0123456789abcdef", true
+		case "PATH_PREFIX":
+			return "/frontend-prefix", true
+		case "ALLOWED_PAYMENT_NOTIFY_PATHS":
+			return allowedPath, true
+		}
+		return "", false
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := newRouter(cfg)
+
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodPost, allowedPath+"?money=8", nil))
+	if w.Code != http.StatusOK || w.Body.String() != allowedPath+"?money=8" {
+		t.Fatalf("allowed callback got status=%d body=%q", w.Code, w.Body.String())
+	}
+	if backendCalls != 1 {
+		t.Fatalf("backend calls after allowed callback = %d, want 1", backendCalls)
+	}
+
+	for _, path := range []string{
+		"/api/v1/guest/payment/notify/Ezpay/NOT-CONFIGURED",
+		"/frontend-prefix/api/v1/guest/payment/notify/Ezpay/NOT-CONFIGURED",
+	} {
+		w = httptest.NewRecorder()
+		r.ServeHTTP(w, httptest.NewRequest(http.MethodPost, path, nil))
+		if w.Code != http.StatusNotFound || !strings.Contains(w.Body.String(), "PAYMENT_NOTIFY_INVALID") {
+			t.Errorf("%s got status=%d body=%q", path, w.Code, w.Body.String())
+		}
+		if backendCalls != 1 {
+			t.Errorf("unlisted callback %s reached backend", path)
+		}
+	}
+}
