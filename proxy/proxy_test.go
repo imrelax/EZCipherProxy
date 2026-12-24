@@ -103,6 +103,7 @@ func TestForward(t *testing.T) {
 func TestTimeoutAndCallback(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	cfg := testConfig(t)
+	cfg.AllowedPaymentNotifyPaths = "/notify"
 	p := New(cfg)
 	p.reverse.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		if r.URL.Path != "/base/notify" || r.URL.RawQuery != "trade=123" {
@@ -111,6 +112,7 @@ func TestTimeoutAndCallback(t *testing.T) {
 		<-r.Context().Done()
 		return nil, r.Context().Err()
 	})
+	p.paymentReverse.Transport = p.reverse.Transport
 	router := gin.New()
 	router.NoRoute(func(c *gin.Context) { p.Forward(c, "/notify", c.Request.URL.RawQuery) })
 	w := httptest.NewRecorder()
@@ -242,6 +244,108 @@ func TestSubscriptionErrorTranslation(t *testing.T) {
 		router.ServeHTTP(w, r)
 		if w.Code != tc.status || !strings.Contains(w.Body.String(), tc.code) || strings.Contains(w.Body.String(), "XB secret") || w.Header().Get("Location") != "" {
 			t.Errorf("status %d body %s headers %v", w.Code, w.Body, w.Header())
+		}
+	}
+}
+
+func TestFinalRouteProtection(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.AllowedAPIPaths = "/api/v1/user"
+	cfg.AllowedPaymentNotifyPaths = "/api/v1/guest/payment/notify/Provider/ABC123"
+	cfg.SubscriptionAllowedPaths = "/private-test"
+	p := New(cfg)
+	calls := 0
+	p.reverse.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		calls++
+		return &http.Response{Request: r, StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("ok"))}, nil
+	})
+	p.paymentReverse.Transport = p.reverse.Transport
+	r := gin.New()
+	r.NoRoute(p.Handle)
+	iv := "abcdef0123456789"
+	for _, tc := range []struct {
+		method, path string
+		status       int
+	}{
+		{"GET", "/user/info", 200},
+		{"GET", "/user-other/info", 404},
+		{"GET", "/guest/payment/notify/Provider/NOT-ALLOWED", 404},
+		{"POST", "/guest/payment/notify/Provider/ABC123", 200},
+		{"POST", "/private-test/0123456789abcdef", 405},
+		{"GET", "/private-test/short", 404},
+	} {
+		w := httptest.NewRecorder()
+		req := httptest.NewRequest(tc.method, "/"+encrypt(t, tc.path, iv), nil)
+		req.Header.Set("X-IV", iv)
+		r.ServeHTTP(w, req)
+		if w.Code != tc.status {
+			t.Errorf("%s: got %d want %d body %s", tc.path, w.Code, tc.status, w.Body)
+		}
+	}
+	if calls != 2 {
+		t.Fatalf("unexpected upstream count: %d", calls)
+	}
+}
+
+func TestInvalidPathsAndPaymentLimits(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.RateLimitEnabled = true
+	cfg.RateLimitBurst = 1
+	cfg.RateLimitPerSecond = 1
+	cfg.PaymentBurst = 1
+	cfg.PaymentRate = 1
+	cfg.AllowedPaymentNotifyPaths = "/notify/ABC123"
+	p := New(cfg)
+	p.reverse.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{Request: r, StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("ok"))}, nil
+	})
+	p.paymentReverse.Transport = p.reverse.Transport
+	r := gin.New()
+	r.NoRoute(func(c *gin.Context) {
+		if cfg.IsPaymentNotifyPath(c.Request.URL.Path) {
+			p.Forward(c, c.Request.URL.Path, c.Request.URL.RawQuery)
+			return
+		}
+		p.Handle(c)
+	})
+	for _, tc := range []struct {
+		path   string
+		status int
+	}{
+		{"/invalid!", 400}, {"/invalid!", 429}, {"/notify/ABC123", 200}, {"/notify/ABC123", 429},
+	} {
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, httptest.NewRequest("GET", tc.path, nil))
+		if w.Code != tc.status {
+			t.Fatalf("%s: got %d want %d", tc.path, w.Code, tc.status)
+		}
+	}
+}
+
+func TestSubscriptionUnexpectedResponse(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.SubscriptionAllowedPaths = "/private-test"
+	p := New(cfg)
+	r := gin.New()
+	r.NoRoute(func(c *gin.Context) { p.HandleSubscription(c, c.Request.URL.Path) })
+	for _, tc := range []struct {
+		status  int
+		content string
+		timeout bool
+	}{
+		{302, "text/plain", false}, {200, "text/html; charset=utf-8", false}, {0, "", true},
+	} {
+		p.reverse.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if tc.timeout {
+				<-req.Context().Done()
+				return nil, req.Context().Err()
+			}
+			return &http.Response{Request: req, StatusCode: tc.status, Header: http.Header{"Content-Type": {tc.content}, "Location": {"/internal"}}, Body: io.NopCloser(strings.NewReader("private backend"))}, nil
+		})
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, httptest.NewRequest("GET", "/private-test/0123456789abcdef", nil))
+		if !strings.Contains(w.Body.String(), "SUBSCRIPTION_UNAVAILABLE") || strings.Contains(w.Body.String(), "private backend") || w.Header().Get("Location") != "" {
+			t.Fatalf("unexpected response %d %s", w.Code, w.Body)
 		}
 	}
 }

@@ -94,3 +94,28 @@ func TestNewValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestWhitelistDefaultsAndValidation(t *testing.T) {
+	parse := func(overrides map[string]string) (*Config, error) {
+		return Parse(func(k string) (string, bool) {
+			if v, ok := overrides[k]; ok {
+				return v, true
+			}
+			v, ok := map[string]string{"BACKEND_API_URL": "https://example.com", "AES_KEY": "0123456789abcdef"}[k]
+			return v, ok
+		})
+	}
+	cfg, err := parse(nil)
+	if err != nil || !cfg.IsAPIPathAllowed("/api/v1/user/info") || cfg.IsAPIPathAllowed("/api/v1/admin/info") || cfg.IsAPIPathAllowed("/api/v1/user-other/info") {
+		t.Fatalf("default path policy wrong: %v", err)
+	}
+	cfg, err = parse(map[string]string{"ALLOWED_API_PATHS": "", "PAYMENT_NOTIFY_PATH_PREFIXES": "/callback", "ALLOWED_PAYMENT_NOTIFY_PATHS": "/callback/ABC123"})
+	if err != nil || cfg.IsAPIPathAllowed("/api/v1/user/info") || !cfg.IsPaymentNotifyEndpoint("/callback/other") || cfg.IsPaymentNotifyPath("/callback/other") {
+		t.Fatalf("custom path policy wrong: %v", err)
+	}
+	for k, v := range map[string]string{"ALLOWED_API_PATHS": "/other", "PAYMENT_NOTIFY_PATH_PREFIXES": "/", "TRUSTED_PROXIES": "0.0.0.0/0", "METRICS_LISTEN": "0.0.0.0:9090", "SUBSCRIPTION_TOKEN_MIN_LENGTH": "1"} {
+		if _, err := parse(map[string]string{k: v}); err == nil {
+			t.Fatalf("accepted %s", k)
+		}
+	}
+}

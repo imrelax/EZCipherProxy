@@ -6,21 +6,19 @@ import (
 	"crypto/subtle"
 	"encoding/base64"
 	"errors"
-
-	"EZ-Encrypt-Middleware/config"
 )
 
 // Decryption preserves the existing nested Base64 and raw UTF-8 key/IV protocol.
-func Decryption(str, iv string) (string, error) {
+func Decrypt(str, key, iv string) (string, error) {
 	invalid := errors.New("invalid encrypted path")
-	if config.AppConfig == nil || len(config.AppConfig.AESKey) != aes.BlockSize || len(iv) != aes.BlockSize {
+	if len(key) != aes.BlockSize || len(iv) != aes.BlockSize {
 		return "", invalid
 	}
 	data, err := base64.StdEncoding.DecodeString(str)
 	if err != nil || len(data) == 0 || len(data)%aes.BlockSize != 0 {
 		return "", invalid
 	}
-	block, err := aes.NewCipher([]byte(config.AppConfig.AESKey))
+	block, err := aes.NewCipher([]byte(key))
 	if err != nil {
 		return "", invalid
 	}

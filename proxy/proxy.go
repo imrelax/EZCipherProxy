@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
@@ -26,10 +25,14 @@ import (
 )
 
 type Proxy struct {
-	cfg     *config.Config
-	reverse *httputil.ReverseProxy
-	limiter *ipLimiter
-	slots   *semaphore.Weighted
+	paymentReverse *httputil.ReverseProxy
+	stats          proxyStats
+	cfg            *config.Config
+	reverse        *httputil.ReverseProxy
+	limiter        *ipLimiter
+	slots          *semaphore.Weighted
+	paymentLimiter *ipLimiter
+	paymentSlots   *semaphore.Weighted
 }
 
 type targetKey struct{}
@@ -41,7 +44,11 @@ func New(cfg *config.Config) *Proxy {
 	transport.MaxIdleConns = cfg.MaxIdleConns
 	transport.MaxIdleConnsPerHost = cfg.MaxIdleConns
 	transport.IdleConnTimeout = cfg.IdleConnTimeout
+	transport.ResponseHeaderTimeout = cfg.Timeout
+	transport.MaxConnsPerHost = cfg.MaxUpstreamConnections
 	p := &Proxy{cfg: cfg}
+	p.paymentLimiter = &ipLimiter{perSecond: rate.Limit(cfg.PaymentRate), burst: cfg.PaymentBurst, clients: make(map[string]*clientBucket)}
+	p.paymentSlots = semaphore.NewWeighted(int64(cfg.PaymentConcurrency))
 	if cfg.ConcurrencyLimitEnabled {
 		p.slots = semaphore.NewWeighted(int64(cfg.MaxConcurrentRequests))
 	}
@@ -57,9 +64,16 @@ func New(cfg *config.Config) *Proxy {
 			r.Out.Host = target.Host
 			r.Out.Header.Del("X-IV")
 			r.SetXForwarded()
+			if ip := p.peerIP(r.In); ip != "" {
+				r.Out.Header.Set("X-Forwarded-For", ip)
+			}
 		},
 		ModifyResponse: func(resp *http.Response) error {
-			if resp.Request != nil && resp.StatusCode >= 400 && isSubscriptionResponse(resp) {
+			if resp.Request != nil && isSubscriptionResponse(resp) && (resp.StatusCode >= 400 || (resp.StatusCode >= 300 && resp.StatusCode < 400 && resp.StatusCode != http.StatusNotModified) || strings.HasPrefix(strings.ToLower(resp.Header.Get("Content-Type")), "text/html")) {
+				if resp.StatusCode < 400 {
+					resp.StatusCode = http.StatusBadGateway
+					resp.Status = "502 Bad Gateway"
+				}
 				// Never relay the backend's error body or headers to subscription clients.
 				resp.Body.Close()
 				code, message := subscriptionError(resp.StatusCode)
@@ -79,6 +93,7 @@ func New(cfg *config.Config) *Proxy {
 			return nil
 		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+			p.stats.upstreamErrors.Add(1)
 			status := http.StatusBadGateway
 			var tooLarge *http.MaxBytesError
 			if errors.As(err, &tooLarge) {
@@ -88,9 +103,24 @@ func New(cfg *config.Config) *Proxy {
 				status = http.StatusGatewayTimeout
 			}
 			log.Printf("upstream error request_id=%s status=%d type=%T", r.Header.Get("X-Request-ID"), status, err)
-			http.Error(w, http.StatusText(status), status)
+			if subscription, _ := r.Context().Value(subscriptionKey{}).(bool); subscription {
+				code, message := subscriptionError(status)
+				w.Header().Set("Content-Type", "application/json; charset=utf-8")
+				w.Header().Set("Cache-Control", "no-store")
+				w.WriteHeader(status)
+				_ = json.NewEncoder(w).Encode(map[string]string{"code": code, "message": message})
+				return
+			}
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.WriteHeader(status)
+			_ = json.NewEncoder(w).Encode(map[string]string{"code": "UPSTREAM_ERROR", "message": http.StatusText(status), "request_id": r.Header.Get("X-Request-ID")})
 		},
 	}
+	paymentTransport := transport.Clone()
+	paymentTransport.MaxConnsPerHost = cfg.PaymentConcurrency
+	paymentProxy := *p.reverse
+	paymentProxy.Transport = paymentTransport
+	p.paymentReverse = &paymentProxy
 	return p
 }
 
@@ -150,91 +180,103 @@ func ResolvePath(cfg *config.Config, plain string) (string, string, error) {
 }
 
 func (p *Proxy) Handle(c *gin.Context) {
+	if !p.CheckRate(c, false, false) {
+		return
+	}
 	iv := c.GetHeader("X-IV")
 	encoded := strings.TrimPrefix(c.Request.URL.Path, "/")
 	if len(encoded) > 16384 {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid path"})
+		c.JSON(http.StatusBadRequest, gin.H{"code": "INVALID_PATH", "error": "invalid path"})
 		return
 	}
 	data, err := base64.URLEncoding.DecodeString(encoded)
 	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid encrypted path"})
+		p.stats.decryptFailures.Add(1)
+		c.JSON(http.StatusBadRequest, gin.H{"code": "INVALID_ENCRYPTED_PATH", "error": "invalid encrypted path"})
 		return
 	}
-	plain, err := utils.Decryption(string(data), iv)
+	plain, err := utils.Decrypt(string(data), p.cfg.AESKey, iv)
 	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid encrypted path"})
+		p.stats.decryptFailures.Add(1)
+		c.JSON(http.StatusBadRequest, gin.H{"code": "INVALID_ENCRYPTED_PATH", "error": "invalid encrypted path"})
 		return
 	}
 	path, query, err := ResolvePath(p.cfg, plain)
 	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid path"})
+		if u, parseErr := url.ParseRequestURI(plain); parseErr == nil && p.cfg.IsSubscriptionPath(u.Path) {
+			subscriptionErrorResponse(c, http.StatusNotFound, "SUBSCRIPTION_INVALID", "订阅地址无效或已失效")
+			return
+		}
+		c.JSON(http.StatusBadRequest, gin.H{"code": "INVALID_PATH", "error": "invalid path"})
 		return
 	}
-	release, ok := p.acquire(c, false)
-	if !ok {
-		return
-	}
-	defer release()
 	p.Forward(c, path, joinQuery(query, c.Request.URL.RawQuery))
 }
 
-// HandleSubscription serves the plain subscription URL used by subscription
-// clients, which cannot attach X-IV for the encrypted-path endpoint.
+// HandleSubscription also covers invalid token attempts before forwarding.
 func (p *Proxy) HandleSubscription(c *gin.Context, path string) {
-	release, ok := p.acquire(c, true)
-	if !ok {
+	if !p.CheckRate(c, true, false) {
 		return
 	}
-	defer release()
-	if c.Request.Method != http.MethodGet && c.Request.Method != http.MethodHead {
-		subscriptionErrorResponse(c, http.StatusMethodNotAllowed, "SUBSCRIPTION_REQUEST_INVALID", "订阅请求无效")
-		return
-	}
-	if !p.cfg.SubscriptionPathAllowed(path) || !NormalizePath(path) || strings.Contains(c.Request.URL.EscapedPath(), "%") {
+	if strings.Contains(c.Request.URL.EscapedPath(), "%") {
 		subscriptionErrorResponse(c, http.StatusNotFound, "SUBSCRIPTION_INVALID", "订阅地址无效或已失效")
 		return
 	}
 	p.Forward(c, path, c.Request.URL.RawQuery)
 }
 
-// acquire applies the same per-peer rate and concurrency limits to encrypted
-// API requests and plain subscription requests. Forwarded IP headers are not
-// trusted because they may be supplied by the caller.
-func (p *Proxy) acquire(c *gin.Context, subscription bool) (func(), bool) {
-	if p.limiter != nil {
-		ip, _, err := net.SplitHostPort(c.Request.RemoteAddr)
-		if err != nil || net.ParseIP(ip) == nil {
-			if subscription {
-				subscriptionErrorResponse(c, http.StatusBadRequest, "SUBSCRIPTION_REQUEST_INVALID", "订阅请求无效")
-			} else {
-				c.JSON(http.StatusBadRequest, gin.H{"error": "invalid remote address"})
-			}
-			return nil, false
-		}
-		retry := p.limiter.allow(net.ParseIP(ip).String(), time.Now())
-		if retry > 0 {
-			seconds := (retry + time.Second - 1) / time.Second
-			c.Header("Retry-After", strconv.FormatInt(int64(seconds), 10))
-			if subscription {
-				subscriptionErrorResponse(c, http.StatusTooManyRequests, "SUBSCRIPTION_RATE_LIMITED", "订阅请求过于频繁")
-			} else {
-				c.JSON(http.StatusTooManyRequests, gin.H{"error": "请求过于频繁，请稍后重试"})
-			}
-			return nil, false
-		}
+// CheckRate is idempotent within each traffic class, so invalid paths and
+// valid requests consume the same entrance quota without double charging.
+func (p *Proxy) CheckRate(c *gin.Context, subscription, payment bool) bool {
+	key := "api-rate-checked"
+	limiter := p.limiter
+	if payment {
+		key = "payment-rate-checked"
+		limiter = p.paymentLimiter
 	}
-	if p.slots != nil {
-		if !p.slots.TryAcquire(1) {
+	if _, ok := c.Get(key); ok {
+		return true
+	}
+	if limiter == nil {
+		return true
+	}
+	ip := p.peerIP(c.Request)
+	if ip == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"code": "INVALID_REQUEST", "error": "invalid remote address"})
+		return false
+	}
+	if retry := limiter.allow(ip, time.Now()); retry > 0 {
+		c.Header("Retry-After", strconv.FormatInt(int64((retry+time.Second-1)/time.Second), 10))
+		if subscription {
+			subscriptionErrorResponse(c, http.StatusTooManyRequests, "SUBSCRIPTION_RATE_LIMITED", "订阅请求过于频繁")
+		} else {
+			c.JSON(http.StatusTooManyRequests, gin.H{"code": "RATE_LIMIT_EXCEEDED", "error": "请求过于频繁，请稍后重试"})
+		}
+		return false
+	}
+	c.Set(key, true)
+	return true
+}
+
+func (p *Proxy) acquire(c *gin.Context, subscription, payment bool) (func(), bool) {
+	if !p.CheckRate(c, subscription, payment) {
+		return nil, false
+	}
+	slots := p.slots
+	if payment {
+		slots = p.paymentSlots
+	}
+	if slots != nil {
+		if !slots.TryAcquire(1) {
 			c.Header("Retry-After", "1")
 			if subscription {
 				subscriptionErrorResponse(c, http.StatusServiceUnavailable, "SUBSCRIPTION_UNAVAILABLE", "订阅服务暂时不可用")
 			} else {
-				c.JSON(http.StatusServiceUnavailable, gin.H{"error": "服务繁忙，请稍后重试"})
+				c.JSON(http.StatusServiceUnavailable, gin.H{"code": "CONCURRENCY_LIMIT_EXCEEDED", "error": "服务繁忙，请稍后重试"})
 			}
 			return nil, false
 		}
-		return func() { p.slots.Release(1) }, true
+		return func() { slots.Release(1) }, true
 	}
 	return func() {}, true
 }
@@ -256,8 +298,43 @@ func joinQuery(a, b string) string {
 
 // Forward targets only the configured backend, preserving its base path.
 func (p *Proxy) Forward(c *gin.Context, path, query string) {
+	if c.GetHeader("Upgrade") != "" {
+		c.JSON(http.StatusBadRequest, gin.H{"code": "INVALID_REQUEST", "error": "invalid upgrade"})
+		return
+	}
+	subscription := p.cfg.IsSubscriptionPath(path)
+	payment := p.cfg.IsPaymentNotifyPath(path) || p.cfg.IsPaymentNotifyEndpoint(path)
+	if payment {
+		if !p.CheckRate(c, false, true) {
+			return
+		}
+		if !p.cfg.IsPaymentNotifyPath(path) || strings.Contains(c.Request.URL.EscapedPath(), "%") {
+			c.JSON(http.StatusNotFound, gin.H{"code": "PAYMENT_NOTIFY_INVALID", "message": "支付回调地址无效"})
+			return
+		}
+	} else if subscription {
+		if !p.CheckRate(c, true, false) {
+			return
+		}
+		if !p.cfg.SubscriptionPathAllowed(path) || !NormalizePath(path) {
+			subscriptionErrorResponse(c, http.StatusNotFound, "SUBSCRIPTION_INVALID", "订阅地址无效或已失效")
+			return
+		}
+		if c.Request.Method != http.MethodGet && c.Request.Method != http.MethodHead {
+			subscriptionErrorResponse(c, http.StatusMethodNotAllowed, "SUBSCRIPTION_REQUEST_INVALID", "订阅请求无效")
+			return
+		}
+	} else if !p.cfg.IsAPIPathAllowed(path) {
+		c.JSON(http.StatusNotFound, gin.H{"code": "API_PATH_NOT_ALLOWED", "error": "path not found"})
+		return
+	}
+	release, ok := p.acquire(c, subscription && !payment, payment)
+	if !ok {
+		return
+	}
+	defer release()
 	if !NormalizePath(path) {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid path"})
+		c.JSON(http.StatusBadRequest, gin.H{"code": "INVALID_PATH", "error": "invalid path"})
 		return
 	}
 	target := *p.cfg.Backend
@@ -269,7 +346,11 @@ func (p *Proxy) Forward(c *gin.Context, path, query string) {
 	// 不要把它挪进 Rewrite（那里会在 ServeHTTP 返回前触发取消，导致上游请求被中断）。
 	defer cancel()
 	ctx = context.WithValue(ctx, targetKey{}, &target)
-	ctx = context.WithValue(ctx, subscriptionKey{}, p.cfg.SubscriptionPathAllowed(path))
+	ctx = context.WithValue(ctx, subscriptionKey{}, subscription && !payment)
+	if payment {
+		p.paymentReverse.ServeHTTP(c.Writer, c.Request.WithContext(ctx))
+		return
+	}
 	p.reverse.ServeHTTP(c.Writer, c.Request.WithContext(ctx))
 }
 

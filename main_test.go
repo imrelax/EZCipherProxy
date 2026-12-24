@@ -1,9 +1,14 @@
 package main
 
 import (
+	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
+	"sync/atomic"
+	"syscall"
 	"testing"
 
 	"EZ-Encrypt-Middleware/config"
@@ -68,12 +73,20 @@ func TestBodyLimit(t *testing.T) {
 
 func TestPaymentNotifyWhitelistBypassesPrefixAndRejectsUnknownPaths(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	backendCalls := 0
-	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		backendCalls++
+	var backendCalls atomic.Int32
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		if os.IsPermission(err) || errors.Is(err, syscall.EPERM) {
+			t.Skipf("local listener unavailable: %v", err)
+		}
+		t.Fatal(err)
+	}
+	backend := &httptest.Server{Listener: listener, Config: &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		backendCalls.Add(1)
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte(r.URL.RequestURI()))
-	}))
+	})}}
+	backend.Start()
 	defer backend.Close()
 
 	allowedPath := "/api/v1/guest/payment/notify/Ezpay/ABC123"
@@ -100,8 +113,8 @@ func TestPaymentNotifyWhitelistBypassesPrefixAndRejectsUnknownPaths(t *testing.T
 	if w.Code != http.StatusOK || w.Body.String() != allowedPath+"?money=8" {
 		t.Fatalf("allowed callback got status=%d body=%q", w.Code, w.Body.String())
 	}
-	if backendCalls != 1 {
-		t.Fatalf("backend calls after allowed callback = %d, want 1", backendCalls)
+	if backendCalls.Load() != 1 {
+		t.Fatalf("backend calls after allowed callback = %d, want 1", backendCalls.Load())
 	}
 
 	for _, path := range []string{
@@ -113,7 +126,7 @@ func TestPaymentNotifyWhitelistBypassesPrefixAndRejectsUnknownPaths(t *testing.T
 		if w.Code != http.StatusNotFound || !strings.Contains(w.Body.String(), "PAYMENT_NOTIFY_INVALID") {
 			t.Errorf("%s got status=%d body=%q", path, w.Code, w.Body.String())
 		}
-		if backendCalls != 1 {
+		if backendCalls.Load() != 1 {
 			t.Errorf("unlisted callback %s reached backend", path)
 		}
 	}

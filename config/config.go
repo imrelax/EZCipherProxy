@@ -3,6 +3,8 @@ package config
 import (
 	"fmt"
 	"log"
+	"net"
+	"net/netip"
 	"net/url"
 	"os"
 	"strconv"
@@ -14,9 +16,16 @@ import (
 )
 
 type Config struct {
+	PaymentNotifyPathPrefixes                                           string
+	UpstreamHealthPath, MetricsListen                                   string
+	MaxUpstreamConnections                                              int
+	SubscriptionTokenMin, SubscriptionTokenMax                          int
+	TrustedProxies                                                      []netip.Prefix
 	Port, BackendAPIURL, AESKey, CORSOrigin, AllowedOrigins             string
 	RequestTimeout, EnableLogging, DebugMode, AllowedPaymentNotifyPaths string
 	PathPrefix, ApiPrefix                                               string
+	AllowedAPIPaths                                                     string
+	PaymentRate, PaymentBurst, PaymentConcurrency                       int
 	Backend                                                             *url.URL
 	MaxRequestBodyBytes                                                 int64
 	SubscriptionAllowedPaths                                            string
@@ -59,13 +68,81 @@ func Parse(lookup func(string) (string, bool)) (*Config, error) {
 		PathPrefix:                get("PATH_PREFIX", ""), ApiPrefix: get("API_PREFIX", "/api/v1"),
 	}
 	c.SubscriptionAllowedPaths = get("SUBSCRIPTION_ALLOWED_PATHS", "")
+	c.PaymentNotifyPathPrefixes = get("PAYMENT_NOTIFY_PATH_PREFIXES", "")
+	for _, prefix := range split(c.PaymentNotifyPathPrefixes) {
+		if !validRoute(prefix) || strings.TrimRight(prefix, "/") == "" {
+			return nil, fmt.Errorf("PAYMENT_NOTIFY_PATH_PREFIXES 必须为非根绝对路径")
+		}
+	}
+	for name, dest := range map[string]*int{"SUBSCRIPTION_TOKEN_MIN_LENGTH": &c.SubscriptionTokenMin, "SUBSCRIPTION_TOKEN_MAX_LENGTH": &c.SubscriptionTokenMax} {
+		fallback := "16"
+		if name == "SUBSCRIPTION_TOKEN_MAX_LENGTH" {
+			fallback = "128"
+		}
+		v, err := strconv.Atoi(get(name, fallback))
+		if err != nil || v < 8 || v > 512 {
+			return nil, fmt.Errorf("%s 必须为 8–512 的整数", name)
+		}
+		*dest = v
+	}
+	if c.SubscriptionTokenMin > c.SubscriptionTokenMax {
+		return nil, fmt.Errorf("订阅令牌长度范围无效")
+	}
+	for name, dest := range map[string]*int{"PAYMENT_RATE_LIMIT_PER_SECOND": &c.PaymentRate, "PAYMENT_RATE_LIMIT_BURST": &c.PaymentBurst, "PAYMENT_MAX_CONCURRENT_REQUESTS": &c.PaymentConcurrency} {
+		fallback := "30"
+		if name == "PAYMENT_RATE_LIMIT_BURST" {
+			fallback = "60"
+		}
+		v, err := strconv.Atoi(get(name, fallback))
+		if err != nil || v < 1 || v > 100000 {
+			return nil, fmt.Errorf("%s 必须为 1–100000 的整数", name)
+		}
+		*dest = v
+	}
+	c.UpstreamHealthPath = get("UPSTREAM_HEALTH_PATH", "")
+	if c.UpstreamHealthPath != "" {
+		path := c.UpstreamHealthPath
+		if !strings.HasPrefix(path, "/") || strings.ContainsAny(path, "?#%\\") || strings.Contains(path, "//") {
+			return nil, fmt.Errorf("UPSTREAM_HEALTH_PATH 必须为绝对路径，不含查询参数")
+		}
+		for _, segment := range strings.Split(path, "/") {
+			if segment == "." || segment == ".." {
+				return nil, fmt.Errorf("UPSTREAM_HEALTH_PATH 无效")
+			}
+		}
+	}
+	c.MetricsListen = get("METRICS_LISTEN", "")
+	if c.MetricsListen != "" {
+		host, port, err := net.SplitHostPort(c.MetricsListen)
+		ip, ipErr := netip.ParseAddr(host)
+		portNum, portErr := strconv.Atoi(port)
+		if err != nil || ipErr != nil || !ip.IsLoopback() || portErr != nil || portNum < 1 || portNum > 65535 {
+			return nil, fmt.Errorf("METRICS_LISTEN 必须为本机回环地址和端口")
+		}
+	}
+	var connErr error
+	c.MaxUpstreamConnections, connErr = strconv.Atoi(get("MAX_UPSTREAM_CONNECTIONS", "200"))
+	if connErr != nil || c.MaxUpstreamConnections < 1 || c.MaxUpstreamConnections > 100000 {
+		return nil, fmt.Errorf("MAX_UPSTREAM_CONNECTIONS 必须为 1–100000 的整数")
+	}
+	for _, item := range split(get("TRUSTED_PROXIES", "")) {
+		if ip, err := netip.ParseAddr(item); err == nil && ip.Zone() == "" {
+			c.TrustedProxies = append(c.TrustedProxies, netip.PrefixFrom(ip, ip.BitLen()))
+			continue
+		}
+		prefix, err := netip.ParsePrefix(item)
+		if err != nil || prefix.Bits() == 0 {
+			return nil, fmt.Errorf("TRUSTED_PROXIES 必须为明确的 IP 或 CIDR")
+		}
+		c.TrustedProxies = append(c.TrustedProxies, prefix.Masked())
+	}
 	body, bodyErr := strconv.ParseInt(get("MAX_REQUEST_BODY_BYTES", "8388608"), 10, 64)
 	if bodyErr != nil || body <= 0 {
 		return nil, fmt.Errorf("MAX_REQUEST_BODY_BYTES 必须为正整数")
 	}
 	c.MaxRequestBodyBytes = body
 	for _, p := range split(c.SubscriptionAllowedPaths) {
-		if !strings.HasPrefix(p, "/") || strings.Contains(p, "..") || strings.Contains(p, "//") || strings.ContainsAny(p, "?#%\\") {
+		if !validRoute(p) || strings.TrimRight(p, "/") == "" {
 			return nil, fmt.Errorf("SUBSCRIPTION_ALLOWED_PATHS 必须为有效的后端绝对路径")
 		}
 	}
@@ -94,12 +171,23 @@ func Parse(lookup func(string) (string, bool)) (*Config, error) {
 			return nil, fmt.Errorf("%s 路径无效", name)
 		}
 	}
+	if c.ApiPrefix == "" || !validRoute(c.ApiPrefix) {
+		return nil, fmt.Errorf("API_PREFIX 必须为非根绝对路径")
+	}
+	// Defaults follow the existing Xboard user-facing namespaces. Other
+	// backends may override the complete final path list in their deployment.
+	c.AllowedAPIPaths = get("ALLOWED_API_PATHS", strings.Join([]string{c.ApiPrefix + "/user", c.ApiPrefix + "/guest", c.ApiPrefix + "/passport", c.ApiPrefix + "/client"}, ","))
+	for _, path := range split(c.AllowedAPIPaths) {
+		if !validRoute(path) || !strings.HasPrefix(path, c.ApiPrefix+"/") {
+			return nil, fmt.Errorf("ALLOWED_API_PATHS 必须为 API_PREFIX 下的完整路径")
+		}
+	}
 	ms, err := strconv.ParseInt(c.RequestTimeout, 10, 32)
 	if err != nil || ms <= 0 {
 		return nil, fmt.Errorf("REQUEST_TIMEOUT 必须为正整数毫秒")
 	}
 	c.Timeout = time.Duration(ms) * time.Millisecond
-	c.RateLimitEnabled, err = strconv.ParseBool(get("ENABLE_RATE_LIMIT", "false"))
+	c.RateLimitEnabled, err = strconv.ParseBool(get("ENABLE_RATE_LIMIT", "true"))
 	if err != nil {
 		return nil, fmt.Errorf("ENABLE_RATE_LIMIT 必须为布尔值")
 	}
@@ -112,7 +200,7 @@ func Parse(lookup func(string) (string, bool)) (*Config, error) {
 		return nil, fmt.Errorf("RATE_LIMIT_BURST 必须为 1–1000000 的整数")
 	}
 
-	c.ConcurrencyLimitEnabled, err = strconv.ParseBool(get("ENABLE_CONCURRENCY_LIMIT", "false"))
+	c.ConcurrencyLimitEnabled, err = strconv.ParseBool(get("ENABLE_CONCURRENCY_LIMIT", "true"))
 	if err != nil {
 		return nil, fmt.Errorf("ENABLE_CONCURRENCY_LIMIT 必须为布尔值")
 	}
@@ -140,6 +228,9 @@ func Parse(lookup func(string) (string, bool)) (*Config, error) {
 	if err != nil || c.IdleConnTimeout <= 0 {
 		return nil, fmt.Errorf("IDLE_CONN_TIMEOUT 必须为正时间，例如 90s")
 	}
+	if c.CORSOrigin != "*" && c.CORSOrigin != "restricted" {
+		return nil, fmt.Errorf("CORS_ORIGIN 必须为 * 或 restricted")
+	}
 	if c.CORSOrigin != "*" {
 		if len(c.GetAllowedOrigins()) == 0 {
 			return nil, fmt.Errorf("ALLOWED_ORIGINS 白名单不能为空")
@@ -152,7 +243,7 @@ func Parse(lookup func(string) (string, bool)) (*Config, error) {
 		}
 	}
 	for _, p := range c.GetAllowedPaymentNotifyPaths() {
-		if !strings.HasPrefix(p, "/") || strings.Contains(p, "..") || strings.ContainsAny(p, "?#%") || strings.Contains(p, "//") {
+		if !validRoute(p) || p == "/" || strings.HasSuffix(p, "/") {
 			return nil, fmt.Errorf("ALLOWED_PAYMENT_NOTIFY_PATHS 必须填写不含 query 的绝对路径")
 		}
 	}
@@ -182,7 +273,16 @@ func (c *Config) IsPaymentNotifyPath(path string) bool {
 // family so unknown callback paths can be rejected without requiring PATH_PREFIX.
 func (c *Config) IsPaymentNotifyEndpoint(path string) bool {
 	base := strings.TrimRight(c.ApiPrefix, "/") + "/guest/payment/notify"
-	return path == base || strings.HasPrefix(path, base+"/")
+	if path == base || strings.HasPrefix(path, base+"/") {
+		return true
+	}
+	for _, prefix := range split(c.PaymentNotifyPathPrefixes) {
+		prefix = strings.TrimRight(prefix, "/")
+		if path == prefix || strings.HasPrefix(path, prefix+"/") {
+			return true
+		}
+	}
+	return false
 }
 
 func split(s string) []string {
@@ -215,7 +315,7 @@ func (c *Config) SubscriptionPathAllowed(path string) bool {
 			continue
 		}
 		token := strings.TrimPrefix(path, prefix+"/")
-		if len(token) < 16 || len(token) > 128 {
+		if len(token) < c.SubscriptionTokenMin || len(token) > c.SubscriptionTokenMax {
 			continue
 		}
 		validToken := true
@@ -226,6 +326,43 @@ func (c *Config) SubscriptionPathAllowed(path string) bool {
 			}
 		}
 		if validToken {
+			return true
+		}
+	}
+	return false
+}
+
+// validRoute validates static configured paths before runtime routing.
+func validRoute(path string) bool {
+	if !strings.HasPrefix(path, "/") || strings.Contains(path, "//") || strings.ContainsAny(path, "?#%\\") {
+		return false
+	}
+	for _, r := range path {
+		if r <= 32 || r == 127 {
+			return false
+		}
+	}
+	for _, seg := range strings.Split(path, "/") {
+		if seg == "." || seg == ".." {
+			return false
+		}
+	}
+	return true
+}
+
+// IsAPIPathAllowed matches final backend API paths by segment boundary.
+// An empty list denies ordinary API forwarding.
+func (c *Config) IsAPIPathAllowed(path string) bool {
+	if !strings.HasPrefix(path, c.ApiPrefix+"/") {
+		return false
+	}
+	prefixes := split(c.AllowedAPIPaths)
+	if len(prefixes) == 0 {
+		return false
+	}
+	for _, prefix := range prefixes {
+		prefix = strings.TrimRight(prefix, "/")
+		if path == prefix || strings.HasPrefix(path, prefix+"/") {
 			return true
 		}
 	}
