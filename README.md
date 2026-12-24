@@ -44,6 +44,7 @@ go run .
 
 - 解密为 `/user/info` 时，转发到 `/api/v1/user/info`。
 - 解密路径匹配订阅路径前缀时，校验令牌段并直接转发。
+- 配置的订阅路径也支持明文 GET/HEAD 访问，例如 `/你的私有订阅前缀/令牌`，供不支持自定义 `X-IV` 请求头的订阅客户端使用。该路径只允许一个 16–128 位 URL 安全字符令牌段，并应用相同的限流和并发限制；无效地址返回本项目订阅错误码，不转发上游错误内容。
 - 配置的支付回调路径直接转发并保留查询参数。配置路径不包含外部 `PATH_PREFIX` 或查询参数。
 - 设置 `PATH_PREFIX=/ez` 后，外部请求需带 `/ez` 前缀。
 - `/healthz` 和 `/readyz` 提供健康检查，无需加密。
@@ -113,7 +114,7 @@ GitHub Actions 在 main 分支更新、推送 v 开头的标签或手动触发�
 
 `MAX_REQUEST_BODY_BYTES=8388608` 限制请求体大小，单位为字节。
 
-通过 `SUBSCRIPTION_ALLOWED_PATHS=/cl/dy/` 设置后端订阅路径前缀，多个前缀使用英文逗号分隔。客户端解密路径应为 `/cl/dy/令牌`。程序要求前缀后有且仅有一个非空令牌段，并由后端验证令牌是否有效。留空时不允许订阅转发。
+通过 `SUBSCRIPTION_ALLOWED_PATHS` 设置后端订阅路径前缀，多个前缀使用英文逗号分隔。请在部署环境中配置自己的私有前缀，不要将真实前缀提交到仓库。程序要求前缀后有且仅有一个 16–128 位 URL 安全字符令牌段，并由后端验证令牌是否有效。留空时不允许订阅转发。格式不合法或上游判定令牌无效时统一返回 `SUBSCRIPTION_INVALID`，不会公开上游错误正文或响应头。
 
 订阅请求的上游 HTTP 错误会转换为本项目 JSON 错误，包含 `code` 和 `message`，不转发上游错误正文或响应头。401、403、404、410 对应 `SUBSCRIPTION_INVALID`，429 对应 `SUBSCRIPTION_RATE_LIMITED`，5xx 对应 `SUBSCRIPTION_UNAVAILABLE`，其余 4xx 对应 `SUBSCRIPTION_REQUEST_INVALID`。
 

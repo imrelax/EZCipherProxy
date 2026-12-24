@@ -171,30 +171,77 @@ func (p *Proxy) Handle(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid path"})
 		return
 	}
+	release, ok := p.acquire(c, false)
+	if !ok {
+		return
+	}
+	defer release()
+	p.Forward(c, path, joinQuery(query, c.Request.URL.RawQuery))
+}
+
+// HandleSubscription serves the plain subscription URL used by subscription
+// clients, which cannot attach X-IV for the encrypted-path endpoint.
+func (p *Proxy) HandleSubscription(c *gin.Context, path string) {
+	release, ok := p.acquire(c, true)
+	if !ok {
+		return
+	}
+	defer release()
+	if c.Request.Method != http.MethodGet && c.Request.Method != http.MethodHead {
+		subscriptionErrorResponse(c, http.StatusMethodNotAllowed, "SUBSCRIPTION_REQUEST_INVALID", "订阅请求无效")
+		return
+	}
+	if !p.cfg.SubscriptionPathAllowed(path) || !NormalizePath(path) || strings.Contains(c.Request.URL.EscapedPath(), "%") {
+		subscriptionErrorResponse(c, http.StatusNotFound, "SUBSCRIPTION_INVALID", "订阅地址无效或已失效")
+		return
+	}
+	p.Forward(c, path, c.Request.URL.RawQuery)
+}
+
+// acquire applies the same per-peer rate and concurrency limits to encrypted
+// API requests and plain subscription requests. Forwarded IP headers are not
+// trusted because they may be supplied by the caller.
+func (p *Proxy) acquire(c *gin.Context, subscription bool) (func(), bool) {
 	if p.limiter != nil {
-		// RemoteAddr is the direct peer. Forwarded headers are deliberately not trusted.
 		ip, _, err := net.SplitHostPort(c.Request.RemoteAddr)
 		if err != nil || net.ParseIP(ip) == nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid remote address"})
-			return
+			if subscription {
+				subscriptionErrorResponse(c, http.StatusBadRequest, "SUBSCRIPTION_REQUEST_INVALID", "订阅请求无效")
+			} else {
+				c.JSON(http.StatusBadRequest, gin.H{"error": "invalid remote address"})
+			}
+			return nil, false
 		}
 		retry := p.limiter.allow(net.ParseIP(ip).String(), time.Now())
 		if retry > 0 {
 			seconds := (retry + time.Second - 1) / time.Second
 			c.Header("Retry-After", strconv.FormatInt(int64(seconds), 10))
-			c.JSON(http.StatusTooManyRequests, gin.H{"error": "请求过于频繁，请稍后重试"})
-			return
+			if subscription {
+				subscriptionErrorResponse(c, http.StatusTooManyRequests, "SUBSCRIPTION_RATE_LIMITED", "订阅请求过于频繁")
+			} else {
+				c.JSON(http.StatusTooManyRequests, gin.H{"error": "请求过于频繁，请稍后重试"})
+			}
+			return nil, false
 		}
 	}
 	if p.slots != nil {
 		if !p.slots.TryAcquire(1) {
 			c.Header("Retry-After", "1")
-			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "服务繁忙，请稍后重试"})
-			return
+			if subscription {
+				subscriptionErrorResponse(c, http.StatusServiceUnavailable, "SUBSCRIPTION_UNAVAILABLE", "订阅服务暂时不可用")
+			} else {
+				c.JSON(http.StatusServiceUnavailable, gin.H{"error": "服务繁忙，请稍后重试"})
+			}
+			return nil, false
 		}
-		defer p.slots.Release(1)
+		return func() { p.slots.Release(1) }, true
 	}
-	p.Forward(c, path, joinQuery(query, c.Request.URL.RawQuery))
+	return func() {}, true
+}
+
+func subscriptionErrorResponse(c *gin.Context, status int, code, message string) {
+	c.Header("Cache-Control", "no-store")
+	c.JSON(status, gin.H{"code": code, "message": message})
 }
 
 func joinQuery(a, b string) string {

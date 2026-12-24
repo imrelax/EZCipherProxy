@@ -119,6 +119,12 @@ func newRouter(cfg *config.Config) *gin.Engine {
 	p := proxy.New(cfg)
 	r.NoRoute(func(c *gin.Context) {
 		path := c.Request.URL.Path
+		// Subscription clients cannot attach the encrypted-path IV header. Allow
+		// only explicitly configured subscription paths to bypass PATH_PREFIX.
+		if cfg.IsSubscriptionPath(path) {
+			p.HandleSubscription(c, path)
+			return
+		}
 		if cfg.PathPrefix != "" {
 			if path != cfg.PathPrefix && !strings.HasPrefix(path, cfg.PathPrefix+"/") {
 				c.JSON(http.StatusNotFound, gin.H{"error": "path not found"})

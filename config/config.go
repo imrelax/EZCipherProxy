@@ -207,7 +207,17 @@ func (c *Config) SubscriptionPathAllowed(path string) bool {
 			continue
 		}
 		token := strings.TrimPrefix(path, prefix+"/")
-		if token != "" && !strings.ContainsAny(token, "/%\\?#") {
+		if len(token) < 16 || len(token) > 128 {
+			continue
+		}
+		validToken := true
+		for _, b := range []byte(token) {
+			if (b < 'a' || b > 'z') && (b < 'A' || b > 'Z') && (b < '0' || b > '9') && b != '_' && b != '-' {
+				validToken = false
+				break
+			}
+		}
+		if validToken {
 			return true
 		}
 	}

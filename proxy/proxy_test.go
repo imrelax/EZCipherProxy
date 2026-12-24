@@ -203,14 +203,14 @@ func TestConcurrencyLimit(t *testing.T) {
 
 func TestSubscriptionAllowlist(t *testing.T) {
 	cfg := testConfig(t)
-	cfg.SubscriptionAllowedPaths = "/cl/dy/"
-	if p, _, err := ResolvePath(cfg, "/cl/dy/629a1fcdd4a707f35cde8423f402c8e5"); err != nil || p != "/cl/dy/629a1fcdd4a707f35cde8423f402c8e5" {
+	cfg.SubscriptionAllowedPaths = "/private-subscription/"
+	if p, _, err := ResolvePath(cfg, "/private-subscription/629a1fcdd4a707f35cde8423f402c8e5"); err != nil || p != "/private-subscription/629a1fcdd4a707f35cde8423f402c8e5" {
 		t.Fatal(p, err)
 	}
-	if cfg.IsSubscriptionPath("/cl/dy-other/token") {
+	if cfg.IsSubscriptionPath("/private-subscription-other/token") {
 		t.Fatal("unrelated path matched subscription prefix")
 	}
-	for _, path := range []string{"/cl/dy", "/cl/dy/", "/cl/dy/token/extra"} {
+	for _, path := range []string{"/private-subscription", "/private-subscription/", "/private-subscription/token/extra"} {
 		if _, _, err := ResolvePath(cfg, path); err == nil {
 			t.Errorf("unexpected allowed path %s", path)
 		}
@@ -220,7 +220,7 @@ func TestSubscriptionAllowlist(t *testing.T) {
 func TestSubscriptionErrorTranslation(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	cfg := testConfig(t)
-	cfg.SubscriptionAllowedPaths = "/cl/dy/"
+	cfg.SubscriptionAllowedPaths = "/private-subscription/"
 	p := New(cfg)
 	for _, tc := range []struct {
 		status int
@@ -231,13 +231,13 @@ func TestSubscriptionErrorTranslation(t *testing.T) {
 		{400, "SUBSCRIPTION_REQUEST_INVALID"},
 	} {
 		p.reverse.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
-			return &http.Response{Request: r, StatusCode: tc.status, Header: http.Header{"Location": {"/xb/private"}}, Body: io.NopCloser(strings.NewReader("XB secret /cl/dy/token"))}, nil
+			return &http.Response{Request: r, StatusCode: tc.status, Header: http.Header{"Location": {"/xb/private"}}, Body: io.NopCloser(strings.NewReader("XB secret /private-subscription/token"))}, nil
 		})
 		router := gin.New()
 		router.NoRoute(p.Handle)
 		iv := "abcdef0123456789"
 		w := httptest.NewRecorder()
-		r := httptest.NewRequest("GET", "/"+encrypt(t, "/cl/dy/token", iv), nil)
+		r := httptest.NewRequest("GET", "/"+encrypt(t, "/private-subscription/629a1fcdd4a707f35cde8423f402c8e5", iv), nil)
 		r.Header.Set("X-IV", iv)
 		router.ServeHTTP(w, r)
 		if w.Code != tc.status || !strings.Contains(w.Body.String(), tc.code) || strings.Contains(w.Body.String(), "XB secret") || w.Header().Get("Location") != "" {
