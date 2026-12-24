@@ -59,7 +59,7 @@ func TestResolvePath(t *testing.T) {
 		in, path, query string
 		valid           bool
 	}{
-		{"/user/info", "/api/v1/user/info", "", true}, {"/x/token?a=1", "/x/token", "a=1", true},
+		{"/user/info", "/api/v1/user/info", "", true}, {"/x/0123456789abcdef?a=1", "/x/0123456789abcdef", "a=1", true},
 		{"", "", "", false}, {"../x", "", "", false}, {"/cl/../admin", "", "", false},
 		{"/%2e%2e/admin", "", "", false}, {"/a//b", "", "", false}, {"/%252e%252e/a", "", "", false},
 	} {
